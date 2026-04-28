@@ -8,6 +8,7 @@ const {
   rpc,
   scValToNative,
 } = require('@stellar/stellar-sdk');
+const { AssetDecimalNormalizer } = require('./assetDecimalNormalizer');
 
 /**
  * Service for managing vesting schedules including consolidation and merging functionality.
@@ -17,6 +18,7 @@ class VestingScheduleManager {
     this.config = config;
     this.server = config.soroban.rpcUrl ? new rpc.Server(config.soroban.rpcUrl) : null;
     this.contractId = config.soroban.contractId;
+    this.decimalNormalizer = new AssetDecimalNormalizer();
   }
 
   getContract() {
@@ -36,14 +38,18 @@ class VestingScheduleManager {
       throw error;
     }
 
-    const consolidatedUnvestedBalance = this.sumUnvestedBalances(schedule1, schedule2);
-    const weightedAverageCliff = this.calculateWeightedAverageDate(schedule1, schedule2, 'cliff');
-    const weightedAverageEnd = this.calculateWeightedAverageDate(schedule1, schedule2, 'end');
+    // Determine the result asset code (prefer the first schedule's asset)
+    const resultAssetCode = schedule1.assetCode || schedule2.assetCode || 'XLM';
+    
+    const consolidatedUnvestedBalance = this.sumUnvestedBalances(schedule1, schedule2, resultAssetCode);
+    const weightedAverageCliff = this.calculateWeightedAverageDate(schedule1, schedule2, 'cliff', resultAssetCode);
+    const weightedAverageEnd = this.calculateWeightedAverageDate(schedule1, schedule2, 'end', resultAssetCode);
     const consolidatedStartDate = this.earlierDate(schedule1.startDate, schedule2.startDate);
     const weightedAverageDuration = this.calculateWeightedAverageDuration(
       schedule1, 
       schedule2, 
-      consolidatedUnvestedBalance
+      consolidatedUnvestedBalance,
+      resultAssetCode
     );
 
     const sourceKeypair = Keypair.fromSecret(this.config.soroban.sourceSecret);
@@ -83,6 +89,7 @@ class VestingScheduleManager {
         transactionHash: sentTx.hash,
         consolidatedSchedule: {
           beneficiary: beneficiaryAddress,
+          assetCode: resultAssetCode,
           unvestedBalance: consolidatedUnvestedBalance,
           cliffDate: weightedAverageCliff,
           endDate: weightedAverageEnd,
@@ -127,18 +134,36 @@ class VestingScheduleManager {
     }
   }
 
-  sumUnvestedBalances(schedule1, schedule2) {
-    const balance1 = Number(schedule1.unvestedBalance || schedule1.unvested_balance || 0);
-    const balance2 = Number(schedule2.unvestedBalance || schedule2.unvested_balance || 0);
-    return balance1 + balance2;
+  sumUnvestedBalances(schedule1, schedule2, resultAssetCode = 'XLM') {
+    const assetCode1 = schedule1.assetCode || 'XLM';
+    const assetCode2 = schedule2.assetCode || 'XLM';
+    
+    return this.decimalNormalizer.addAmounts(
+      schedule1.unvestedBalance || schedule1.unvested_balance || 0,
+      assetCode1,
+      schedule2.unvestedBalance || schedule2.unvested_balance || 0,
+      assetCode2,
+      resultAssetCode
+    );
   }
 
-  calculateWeightedAverageDate(schedule1, schedule2, dateField) {
-    const balance1 = Number(schedule1.unvestedBalance || schedule1.unvested_balance || 0);
-    const balance2 = Number(schedule2.unvestedBalance || schedule2.unvested_balance || 0);
-    const totalBalance = balance1 + balance2;
+  calculateWeightedAverageDate(schedule1, schedule2, dateField, resultAssetCode = 'XLM') {
+    const assetCode1 = schedule1.assetCode || 'XLM';
+    const assetCode2 = schedule2.assetCode || 'XLM';
+    
+    // Get normalized balances for accurate weighting
+    const normalizedBalance1 = this.decimalNormalizer.toBasePrecision(
+      schedule1.unvestedBalance || schedule1.unvested_balance || 0,
+      assetCode1
+    );
+    const normalizedBalance2 = this.decimalNormalizer.toBasePrecision(
+      schedule2.unvestedBalance || schedule2.unvested_balance || 0,
+      assetCode2
+    );
+    
+    const totalBalance = normalizedBalance1.plus(normalizedBalance2);
 
-    if (totalBalance === 0) {
+    if (totalBalance.isZero()) {
       return schedule1[dateField] || schedule1[`${dateField}_date`];
     }
 
@@ -148,22 +173,46 @@ class VestingScheduleManager {
     const timestamp1 = date1.getTime();
     const timestamp2 = date2.getTime();
 
-    const weightedTimestamp = (timestamp1 * balance1 + timestamp2 * balance2) / totalBalance;
+    // Use BigNumber for precise weighted average calculation
+    const weightedTimestamp = normalizedBalance1.multipliedBy(timestamp1)
+      .plus(normalizedBalance2.multipliedBy(timestamp2))
+      .dividedBy(totalBalance)
+      .toNumber();
+      
     return new Date(weightedTimestamp).toISOString();
   }
 
-  calculateWeightedAverageDuration(schedule1, schedule2, totalBalance) {
-    const balance1 = Number(schedule1.unvestedBalance || schedule1.unvested_balance || 0);
-    const balance2 = Number(schedule2.unvestedBalance || schedule2.unvested_balance || 0);
+  calculateWeightedAverageDuration(schedule1, schedule2, totalBalance, resultAssetCode = 'XLM') {
+    const assetCode1 = schedule1.assetCode || 'XLM';
+    const assetCode2 = schedule2.assetCode || 'XLM';
+    
+    // Get normalized balances for accurate weighting
+    const normalizedBalance1 = this.decimalNormalizer.toBasePrecision(
+      schedule1.unvestedBalance || schedule1.unvested_balance || 0,
+      assetCode1
+    );
+    const normalizedBalance2 = this.decimalNormalizer.toBasePrecision(
+      schedule2.unvestedBalance || schedule2.unvested_balance || 0,
+      assetCode2
+    );
+    
+    const totalNormalizedBalance = normalizedBalance1.plus(normalizedBalance2);
 
-    if (totalBalance === 0) {
+    if (totalNormalizedBalance.isZero()) {
       return Number(schedule1.vestingDuration || schedule1.vesting_duration || 0);
     }
 
     const duration1 = Number(schedule1.vestingDuration || schedule1.vesting_duration || 0);
     const duration2 = Number(schedule2.vestingDuration || schedule2.vesting_duration || 0);
 
-    return Math.floor((duration1 * balance1 + duration2 * balance2) / totalBalance);
+    // Use BigNumber for precise weighted average calculation
+    const weightedDuration = normalizedBalance1.multipliedBy(duration1)
+      .plus(normalizedBalance2.multipliedBy(duration2))
+      .dividedBy(totalNormalizedBalance)
+      .decimalPlaces(0) // Floor to get integer duration
+      .toNumber();
+
+    return weightedDuration;
   }
 
   earlierDate(date1, date2) {
@@ -177,6 +226,7 @@ class VestingScheduleManager {
       return {
         id: '',
         beneficiary: '',
+        assetCode: 'XLM',
         unvestedBalance: 0,
         cliff: null,
         end: null,
@@ -188,6 +238,7 @@ class VestingScheduleManager {
     return {
       id: result.id || result.schedule_id || '',
       beneficiary: result.beneficiary || result.beneficiary_address || '',
+      assetCode: result.assetCode || result.asset_code || 'XLM',
       unvestedBalance: Number(result.unvested_balance || result.unvestedBalance || 0),
       cliff: result.cliff || result.cliff_date || null,
       end: result.end || result.end_date || null,

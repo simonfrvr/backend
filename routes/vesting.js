@@ -86,18 +86,23 @@ router.post('/calculate-weighted-average', async (req, res) => {
       });
     }
 
-    const unvestedBalance = scheduleManager.sumUnvestedBalances(schedule1, schedule2);
-    const weightedAverageCliff = scheduleManager.calculateWeightedAverageDate(schedule1, schedule2, 'cliff');
-    const weightedAverageEnd = scheduleManager.calculateWeightedAverageDate(schedule1, schedule2, 'end');
+    // Determine the result asset code (prefer the first schedule's asset)
+    const resultAssetCode = schedule1.assetCode || schedule2.assetCode || 'XLM';
+    
+    const unvestedBalance = scheduleManager.sumUnvestedBalances(schedule1, schedule2, resultAssetCode);
+    const weightedAverageCliff = scheduleManager.calculateWeightedAverageDate(schedule1, schedule2, 'cliff', resultAssetCode);
+    const weightedAverageEnd = scheduleManager.calculateWeightedAverageDate(schedule1, schedule2, 'end', resultAssetCode);
     const weightedAverageDuration = scheduleManager.calculateWeightedAverageDuration(
       schedule1, 
       schedule2, 
-      unvestedBalance
+      unvestedBalance,
+      resultAssetCode
     );
 
     res.json({
       success: true,
       data: {
+        assetCode: resultAssetCode,
         totalUnvestedBalance: unvestedBalance,
         weightedAverageCliff,
         weightedAverageEnd,

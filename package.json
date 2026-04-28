@@ -49,6 +49,7 @@
     "archiver": "^6.0.1",
     "aws-sdk": "^2.1500.0",
     "axios": "^1.15.2",
+    "bignumber.js": "^9.1.2",
     "bcrypt": "^6.0.0",
     "better-sqlite3": "^12.9.0",
     "bull": "^4.12.2",

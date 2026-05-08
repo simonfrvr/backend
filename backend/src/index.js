@@ -260,7 +260,7 @@ const { Token, initTokenModel } = models; // models already has these
 const analyticsRoutes = require("./routes/analyticsRoutes");
 
 // Import webhooks routes
-const webhooksRoutes = require("./routes/webhooks");
+const { router: webhooksRoutes } = require("./routes/webhooks");
 const organizationRoutes = require("./routes/organization");
 const hsmRoutes = require("./routes/hsm");
 const historicalPriceRoutes = require("./routes/historicalPriceRoutes");
@@ -345,6 +345,83 @@ app.get("/health/live", (req, res) => {
       rss: Math.round(memoryUsage.rss / 1024 / 1024) + "MB",
     },
   });
+});
+
+// POST /api/auth/register - User registration endpoint
+app.post("/api/auth/register", async (req, res) => {
+  try {
+    const { address, email, signature } = req.body;
+
+    if (!address || !email) {
+      return res.status(400).json({
+        success: false,
+        error: "Address and email are required",
+      });
+    }
+
+    // Validate email format
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(email)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid email format",
+      });
+    }
+
+    // Validate address format (Ethereum address)
+    const addressRegex = /^0x[a-fA-F0-9]{40}$/;
+    if (!addressRegex.test(address)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid address format",
+      });
+    }
+
+    // Check if user already exists
+    const { User } = require('./models');
+    const existingUser = await User.findOne({ where: { address } });
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        error: "User with this address already exists",
+      });
+    }
+
+    // Create new user
+    const user = await User.create({
+      address,
+      email: require('./util/cryptoUtils').encryptEmail(email),
+      role: 'user',
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+
+    // Create tokens for the new user
+    const tokens = await authService.createTokens(address);
+
+    // Set refresh token in secure cookie
+    authService.setRefreshTokenCookie(res, tokens.refreshToken);
+
+    // Return access token in response
+    res.status(201).json({
+      success: true,
+      data: {
+        accessToken: tokens.accessToken,
+        expiresIn: tokens.expiresIn,
+        tokenType: tokens.tokenType,
+        user: {
+          address: user.address,
+          role: user.role,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Registration error:", error);
+    res.status(500).json({
+      success: false,
+      error: error.message || "Registration failed",
+    });
+  }
 });
 
 // Authentication endpoints
@@ -484,6 +561,143 @@ app.get("/api/auth/me", authService.authenticate(), async (req, res) => {
     });
   }
 });
+
+// Subscription endpoints
+app.post("/api/subscriptions/create", authService.authenticate(), async (req, res) => {
+  try {
+    const { priceId, paymentMethodId } = req.body;
+    const userAddress = req.user.address;
+
+    if (!priceId || !paymentMethodId) {
+      return res.status(400).json({
+        success: false,
+        error: "priceId and paymentMethodId are required",
+      });
+    }
+
+    // Create Stripe customer if not exists
+    const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+    let customer;
+    
+    const { User } = require('./models');
+    const user = await User.findOne({ where: { address: userAddress } });
+    
+    if (user && user.stripe_customer_id) {
+      customer = await stripe.customers.retrieve(user.stripe_customer_id);
+    } else {
+      customer = await stripe.customers.create({
+        email: require('./util/cryptoUtils').decryptEmail(user.email),
+        metadata: { userAddress },
+      });
+      
+      if (user) {
+        await user.update({ stripe_customer_id: customer.id });
+      }
+    }
+
+    // Create subscription
+    const subscription = await stripe.subscriptions.create({
+      customer: customer.id,
+      items: [{ price: priceId }],
+      payment_behavior: 'default_incomplete',
+      payment_settings: {
+        save_default_payment_method: 'on_subscription',
+      },
+      expand: ['latest_invoice.payment_intent'],
+    });
+
+    // Save subscription to database
+    const { Subscription } = require('./models');
+    await Subscription.create({
+      user_address: userAddress,
+      stripe_subscription_id: subscription.id,
+      stripe_customer_id: customer.id,
+      price_id: priceId,
+      status: subscription.status,
+      current_period_start: new Date(subscription.current_period_start * 1000),
+      current_period_end: new Date(subscription.current_period_end * 1000),
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+
+    res.json({
+      success: true,
+      data: {
+        subscriptionId: subscription.id,
+        clientSecret: subscription.latest_invoice.payment_intent.client_secret,
+        status: subscription.status,
+      },
+    });
+  } catch (error) {
+    console.error("Subscription creation error:", error);
+    res.status(500).json({
+      success: false,
+      error: error.message || "Subscription creation failed",
+    });
+  }
+});
+
+app.post("/api/subscriptions/cancel", authService.authenticate(), async (req, res) => {
+  try {
+    const { subscriptionId, immediate = false } = req.body;
+    const userAddress = req.user.address;
+
+    if (!subscriptionId) {
+      return res.status(400).json({
+        success: false,
+        error: "subscriptionId is required",
+      });
+    }
+
+    // Verify subscription belongs to user
+    const { Subscription } = require('./models');
+    const subscription = await Subscription.findOne({
+      where: { 
+        stripe_subscription_id: subscriptionId,
+        user_address: userAddress,
+      },
+    });
+
+    if (!subscription) {
+      return res.status(404).json({
+        success: false,
+        error: "Subscription not found",
+      });
+    }
+
+    // Cancel subscription in Stripe
+    const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+    const canceledSubscription = await stripe.subscriptions.update(subscriptionId, {
+      cancel_at_period_end: !immediate,
+      ...(immediate && { cancellation_details: { reason: 'requested_by_customer' } }),
+    });
+
+    // Update database
+    await subscription.update({
+      status: canceledSubscription.status,
+      canceled_at: immediate ? new Date() : null,
+      cancel_at_period_end: canceledSubscription.cancel_at_period_end,
+      updated_at: new Date(),
+    });
+
+    res.json({
+      success: true,
+      data: {
+        subscriptionId: canceledSubscription.id,
+        status: canceledSubscription.status,
+        cancelAtPeriodEnd: canceledSubscription.cancel_at_period_end,
+        canceledAt: canceledSubscription.canceled_at ? new Date(canceledSubscription.canceled_at * 1000) : null,
+      },
+    });
+  } catch (error) {
+    console.error("Subscription cancellation error:", error);
+    res.status(500).json({
+      success: false,
+      error: error.message || "Subscription cancellation failed",
+    });
+  }
+});
+
 // Mount webhooks routes
 app.use("/webhooks", webhooksRoutes);
 

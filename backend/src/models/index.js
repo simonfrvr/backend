@@ -8,6 +8,8 @@ const Beneficiary = require("./beneficiary");
 const Organization = require("./organization");
 const Notification = require("./notification");
 const RefreshToken = require("./refreshToken");
+const User = require("./User");
+const Subscription = require("./Subscription");
 const RevocationProposal = require("./revocationProposal");
 const RevocationSignature = require("./revocationSignature");
 const MultiSigConfig = require("./multiSigConfig");
@@ -70,6 +72,8 @@ const models = {
   Organization,
   Notification,
   RefreshToken,
+  User,
+  Subscription,
   DeviceToken,
   VaultLegalDocument,
   VaultLiquidityAlert,

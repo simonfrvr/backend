@@ -214,4 +214,122 @@ router.delete("/celebration-config/:webhookId", async (req, res) => {
   }
 });
 
-module.exports = router;
+/**
+ * POST /webhooks/stripe
+ * Handle Stripe webhook events
+ */
+router.post("/stripe", async (req, res) => {
+  try {
+    const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
+    const sig = req.headers["stripe-signature"];
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+    if (!sig || !webhookSecret) {
+      console.warn("Stripe webhook missing signature or secret");
+      return res.status(400).json({ error: "Webhook signature verification failed" });
+    }
+
+    // Verify webhook signature
+    const event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
+
+    console.log(`Stripe webhook received: ${event.type}`);
+
+    switch (event.type) {
+      case "invoice.payment_succeeded":
+        await handleInvoicePaymentSucceeded(event.data.object);
+        break;
+
+      case "customer.subscription.deleted":
+        await handleCustomerSubscriptionDeleted(event.data.object);
+        break;
+
+      default:
+        console.log(`Unhandled webhook event type: ${event.type}`);
+    }
+
+    res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Stripe webhook error:", error);
+    if (error.type === "StripeSignatureError") {
+      return res.status(400).json({ error: "Webhook signature verification failed" });
+    }
+    res.status(500).json({ error: "Webhook processing failed" });
+  }
+});
+
+/**
+ * Handle invoice.payment_succeeded event
+ */
+async function handleInvoicePaymentSucceeded(invoice) {
+  try {
+    console.log(`Payment succeeded for subscription: ${invoice.subscription}`);
+    
+    const { Subscription } = require("../models");
+    
+    // Update subscription status in database
+    const subscription = await Subscription.findOne({
+      where: { stripe_subscription_id: invoice.subscription }
+    });
+
+    if (subscription) {
+      await subscription.update({
+        status: "active",
+        updated_at: new Date(),
+      });
+
+      console.log(`Updated subscription ${invoice.subscription} to active status`);
+    } else {
+      console.warn(`Subscription ${invoice.subscription} not found in database`);
+    }
+
+    // TODO: Send payment confirmation email
+    // TODO: Grant access to premium features
+    
+  } catch (error) {
+    console.error("Error handling invoice.payment_succeeded:", error);
+    throw error;
+  }
+}
+
+/**
+ * Handle customer.subscription.deleted event
+ */
+async function handleCustomerSubscriptionDeleted(subscription) {
+  try {
+    console.log(`Subscription deleted: ${subscription.id}`);
+    
+    const { Subscription } = require("../models");
+    
+    // Update subscription status in database
+    const dbSubscription = await Subscription.findOne({
+      where: { stripe_subscription_id: subscription.id }
+    });
+
+    if (dbSubscription) {
+      await dbSubscription.update({
+        status: "canceled",
+        canceled_at: new Date(),
+        cancel_at_period_end: false,
+        updated_at: new Date(),
+      });
+
+      console.log(`Updated subscription ${subscription.id} to canceled status`);
+    } else {
+      console.warn(`Subscription ${subscription.id} not found in database`);
+    }
+
+    // TODO: Send cancellation confirmation email
+    // TODO: Revoke access to premium features
+    
+  } catch (error) {
+    console.error("Error handling customer.subscription.deleted:", error);
+    throw error;
+  }
+}
+
+// Export handler functions for testing
+module.exports = {
+  router,
+  handleInvoicePaymentSucceeded,
+  handleCustomerSubscriptionDeleted,
+};
